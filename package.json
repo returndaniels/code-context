@@ -1,8 +1,8 @@
 {
-  "name": "markdown-context",
-  "displayName": "Copiar contexto em Markdown",
-  "description": "Junta arquivos e pastas do workspace num único texto (árvore + conteúdo) para colar ou anexar em qualquer chat de IA.",
-  "version": "0.2.1",
+  "name": "code-context",
+  "displayName": "Code Context",
+  "description": "Gera contexto do código (árvore + arquivos) para copiar, salvar ou enviar direto ao chat de IA no navegador (Gemini por padrão).",
+  "version": "0.4.1",
   "publisher": "local",
   "license": "MIT",
   "engines": {
@@ -12,54 +12,93 @@
     "Other"
   ],
   "main": "./extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "commands": [
       {
-        "command": "mdContext.copyResources",
-        "title": "Copiar contexto em Markdown",
-        "category": "Contexto"
+        "command": "codeContext.copyResources",
+        "title": "Gerar contexto de código",
+        "category": "Code Context"
       },
       {
-        "command": "mdContext.copyWorkspace",
-        "title": "Copiar workspace inteiro em Markdown",
-        "category": "Contexto"
+        "command": "codeContext.copyWorkspace",
+        "title": "Gerar contexto de código do workspace inteiro",
+        "category": "Code Context"
       },
       {
-        "command": "mdContext.copyEditor",
-        "title": "Copiar arquivo/seleção em Markdown",
-        "category": "Contexto"
+        "command": "codeContext.copyEditor",
+        "title": "Gerar contexto de código do arquivo/seleção",
+        "category": "Code Context"
       },
       {
-        "command": "mdContext.saveLast",
-        "title": "Salvar último contexto como arquivo (para anexar)",
-        "category": "Contexto"
+        "command": "codeContext.saveLast",
+        "title": "Salvar último contexto como arquivo",
+        "category": "Code Context"
+      },
+      {
+        "command": "codeContext.sendResources",
+        "title": "Enviar contexto para a IA",
+        "category": "Code Context"
+      },
+      {
+        "command": "codeContext.sendWorkspace",
+        "title": "Enviar workspace inteiro para a IA",
+        "category": "Code Context"
+      },
+      {
+        "command": "codeContext.sendEditor",
+        "title": "Enviar arquivo/seleção para a IA",
+        "category": "Code Context"
+      },
+      {
+        "command": "codeContext.selectAI",
+        "title": "Escolher IA de destino",
+        "category": "Code Context"
+      },
+      {
+        "command": "codeContext.copyPairingCode",
+        "title": "Copiar código de pareamento (extensão do navegador)",
+        "category": "Code Context"
       }
     ],
     "menus": {
       "explorer/context": [
         {
-          "command": "mdContext.copyResources",
+          "command": "codeContext.copyResources",
           "group": "9_cutcopypaste@99"
+        },
+        {
+          "command": "codeContext.sendResources",
+          "group": "9_cutcopypaste@100"
         }
       ],
       "editor/context": [
         {
-          "command": "mdContext.copyEditor",
+          "command": "codeContext.copyEditor",
           "group": "9_cutcopypaste@99"
+        },
+        {
+          "command": "codeContext.sendEditor",
+          "group": "9_cutcopypaste@100"
         }
       ],
       "commandPalette": [
         {
-          "command": "mdContext.copyResources",
+          "command": "codeContext.copyResources",
+          "when": "false"
+        },
+        {
+          "command": "codeContext.sendResources",
           "when": "false"
         }
       ]
     },
     "configuration": {
-      "title": "Copiar contexto em Markdown",
+      "title": "Code Context",
       "properties": {
-        "mdContext.exclude": {
+        "codeContext.exclude": {
           "type": "array",
           "items": {
             "type": "string"
@@ -84,37 +123,87 @@
           ],
           "description": "Padrões glob ignorados (além do .gitignore, quando a pasta é um repositório git)."
         },
-        "mdContext.excludeSecrets": {
+        "codeContext.excludeSecrets": {
           "type": "boolean",
           "default": true,
           "description": "Nunca incluir arquivos com cara de segredo (.env, chaves, certificados, credenciais)."
         },
-        "mdContext.respectGitignore": {
+        "codeContext.respectGitignore": {
           "type": "boolean",
           "default": true,
           "description": "Em repositórios git, usar o .gitignore para decidir o que incluir."
         },
-        "mdContext.maxFileSizeKB": {
+        "codeContext.maxFileSizeKB": {
           "type": "number",
           "default": 200,
           "description": "Arquivos maiores que isso são listados na árvore, mas o conteúdo não é incluído."
         },
-        "mdContext.warnAboveTokens": {
+        "codeContext.warnAboveTokens": {
           "type": "number",
           "default": 200000,
           "description": "Avisar quando o contexto estimado passar deste número de tokens."
         },
-        "mdContext.preamble": {
+        "codeContext.preamble": {
           "type": "string",
           "default": "",
           "description": "Texto opcional colocado no topo (ex.: instruções fixas para a IA)."
         },
-        "mdContext.maxFiles": {
+        "codeContext.maxFiles": {
           "type": "number",
           "default": 1500,
           "description": "Limite de arquivos por cópia (evita varrer pastas enormes sem querer)."
+        },
+        "codeContext.ai.port": {
+          "type": "number",
+          "default": 39517,
+          "description": "Porta local da ponte com a extensão do Chrome (a mesma configurada no popup dela)."
+        },
+        "codeContext.ai.mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "text",
+            "file"
+          ],
+          "default": "auto",
+          "enumDescriptions": [
+            "Texto colado se for pequeno; arquivo .md anexado se for grande",
+            "Sempre colar como texto",
+            "Sempre anexar como arquivo .md"
+          ],
+          "description": "Como o contexto entra na IA."
+        },
+        "codeContext.ai.fileAboveTokens": {
+          "type": "number",
+          "default": 30000,
+          "description": "No modo auto, acima deste tamanho estimado o contexto é anexado como arquivo."
+        },
+        "codeContext.ai.autoSend": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enviar a mensagem automaticamente depois de colar (padrão: só cola, você revisa e aperta Enter)."
+        },
+        "codeContext.ai.timeoutSeconds": {
+          "type": "number",
+          "default": 60,
+          "description": "Quanto tempo esperar uma aba da IA pegar o contexto."
+        },
+        "codeContext.ai.target": {
+          "type": "string",
+          "enum": [
+            "gemini"
+          ],
+          "enumDescriptions": [
+            "Gemini (gemini.google.com) — requer a extensão de navegador 'Code Context → Gemini'"
+          ],
+          "default": "gemini",
+          "description": "IA que recebe o contexto em \"Enviar para a IA\"."
         }
       }
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/returndaniels/code-context"
   }
 }

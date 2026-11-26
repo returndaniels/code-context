@@ -4,6 +4,7 @@ const path = require('path');
 const os = require('os');
 const fs = require('fs/promises');
 const { execFile } = require('child_process');
+const { Bridge } = require('./bridge');
 
 const SECRET_PATTERNS = [
   '**/.env', '**/.env.*', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.ppk',
@@ -22,6 +23,17 @@ const LANG_BY_EXT = {
 };
 
 let lastOutput = null;
+let bridge = null;
+
+// IAs suportadas. Cada uma precisa de uma extensão de navegador que entenda o "target".
+const AI_TARGETS = {
+  gemini: { label: 'Gemini', site: 'gemini.google.com', browserExt: 'Code Context → Gemini' }
+};
+
+function currentAI() {
+  const id = vscode.workspace.getConfiguration('codeContext').get('ai.target', 'gemini');
+  return { id: AI_TARGETS[id] ? id : 'gemini', ...(AI_TARGETS[id] || AI_TARGETS.gemini) };
+}
 
 // ---------- glob ----------
 function globToRegExp(glob) {
@@ -84,7 +96,7 @@ async function walk(absPath, isExcluded, base, acc, ctl) {
 }
 
 async function collectFiles(uris, ctl) {
-  const cfg = vscode.workspace.getConfiguration('mdContext');
+  const cfg = vscode.workspace.getConfiguration('codeContext');
   const patterns = [...cfg.get('exclude', [])];
   if (cfg.get('excludeSecrets', true)) patterns.push(...SECRET_PATTERNS);
   const isExcluded = makeMatcher(patterns);
@@ -176,7 +188,7 @@ function isBinary(buf) {
 }
 
 async function buildContext(absFiles, title) {
-  const cfg = vscode.workspace.getConfiguration('mdContext');
+  const cfg = vscode.workspace.getConfiguration('codeContext');
   const maxBytes = cfg.get('maxFileSizeKB', 200) * 1024;
   const entries = absFiles.map(f => ({ abs: f, rel: displayPath(f) }));
   const sections = [];
@@ -204,34 +216,35 @@ async function buildContext(absFiles, title) {
 
 // ---------- saída ----------
 function approxTokens(text) { return Math.round(text.length / 4); }
+function tokStr(text) { const t = approxTokens(text); return t >= 1000 ? `~${Math.round(t / 1000)}k` : `~${t}`; }
 
 async function deliver(text, info, extra = '') {
   lastOutput = text;
   await vscode.env.clipboard.writeText(text);
-  const cfg = vscode.workspace.getConfiguration('mdContext');
-  const tokens = approxTokens(text);
-  const tokStr = tokens >= 1000 ? `~${Math.round(tokens / 1000)}k` : `~${tokens}`;
-  let msg = `Copiado: ${info.included} arquivo(s), ${tokStr} tokens.`;
+  const cfg = vscode.workspace.getConfiguration('codeContext');
+  let msg = `Contexto gerado e copiado: ${info.included} arquivo(s), ${tokStr(text)} tokens.`;
   if (info.skipped) msg += ` ${info.skipped} omitido(s).`;
   if (extra) msg += ` ${extra}`;
-  const big = tokens > cfg.get('warnAboveTokens', 200000);
+  const big = approxTokens(text) > cfg.get('warnAboveTokens', 200000);
   if (big) msg += ' É grande para colar: melhor salvar como arquivo e anexar no chat.';
   const copy = 'Copiar';
   const save = 'Salvar como arquivo';
+  const ai = `Enviar ao ${currentAI().label}`;
   // "Copiar" copia de novo (caso a área de transferência tenha sido sobrescrita) e mostra o aviso outra vez
   for (;;) {
     const pick = big
-      ? await vscode.window.showWarningMessage(msg, copy, save)
-      : await vscode.window.showInformationMessage(msg, copy, save);
+      ? await vscode.window.showWarningMessage(msg, copy, save, ai)
+      : await vscode.window.showInformationMessage(msg, copy, save, ai);
     if (pick === save) { await saveLast(); return; }
+    if (pick === ai) { await sendToAI(text); return; }
     if (pick !== copy) return;
     await vscode.env.clipboard.writeText(text);
-    if (!msg.startsWith('Copiado de novo')) msg = msg.replace(/^Copiado:/, 'Copiado de novo:');
+    if (!msg.startsWith('Copiado de novo')) msg = msg.replace(/^Contexto gerado e copiado:/, 'Copiado de novo:');
   }
 }
 
 async function saveLast() {
-  if (!lastOutput) { vscode.window.showInformationMessage('Nada copiado ainda.'); return; }
+  if (!lastOutput) { vscode.window.showInformationMessage('Nenhum contexto gerado ainda.'); return; }
   const folder = vscode.workspace.workspaceFolders?.[0]?.name || 'contexto';
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
   const defaultUri = vscode.Uri.file(path.join(os.homedir(), 'Downloads', `contexto-${folder}-${stamp}.md`));
@@ -244,9 +257,79 @@ async function saveLast() {
   }
 }
 
-// ---------- comandos ----------
-async function copyUris(uris, title) {
-  const cfg = vscode.workspace.getConfiguration('mdContext');
+// ---------- envio à IA (via extensão do navegador) ----------
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function sendToAI(text) {
+  lastOutput = text;
+  const cfg = vscode.workspace.getConfiguration('codeContext');
+  const port = cfg.get('ai.port', 39517);
+  const ai = currentAI();
+  const question = await vscode.window.showInputBox({
+    title: `Enviar ao ${ai.label} (${tokStr(text)} tokens)`,
+    prompt: 'Pergunta ou instrução (opcional). Enter envia, Esc cancela.',
+    placeHolder: 'Ex.: explique como esse módulo funciona',
+    ignoreFocusOut: true
+  });
+  if (question === undefined) return;
+
+  let mode = cfg.get('ai.mode', 'auto');
+  if (mode === 'auto') mode = approxTokens(text) > cfg.get('ai.fileAboveTokens', 30000) ? 'file' : 'text';
+  const folder = vscode.workspace.workspaceFolders?.[0]?.name || 'contexto';
+  const payload = { target: ai.id, text, question: question.trim(), mode, fileName: `contexto-${folder}.md`, autoSend: cfg.get('ai.autoSend', false) };
+
+  await bridge.ensure(port);
+  let id;
+  try {
+    ({ id } = await bridge.request(port, 'POST', '/enqueue', payload));
+  } catch (err) {
+    await vscode.env.clipboard.writeText(text);
+    vscode.window.showErrorMessage(`Não foi possível usar a ponte local na porta ${port} (${err.message}). O contexto foi copiado para a área de transferência.`);
+    return;
+  }
+
+  const timeoutMs = cfg.get('ai.timeoutSeconds', 60) * 1000;
+  const result = await vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification, title: `Enviando ao ${ai.label}`, cancellable: true
+  }, async (progress, token) => {
+    const start = Date.now();
+    let lastMsg = '';
+    while (Date.now() - start < timeoutMs) {
+      if (token.isCancellationRequested) {
+        await bridge.request(port, 'POST', '/cancel', { id }).catch(() => {});
+        return { ok: false, error: 'cancelado' };
+      }
+      let st;
+      try { st = await bridge.request(port, 'GET', `/status?id=${id}`); } catch { st = null; }
+      if (st && st.state === 'done') return st.result;
+      let msg;
+      if (st && st.authFailAgo !== null && st.authFailAgo < 5000 && (st.extSeenAgo === null || st.extSeenAgo > 5000)) {
+        msg = 'a extensão do navegador está com o código de pareamento errado (comando "Code Context: Copiar código de pareamento").';
+      } else if (!st || st.extSeenAgo === null || st.extSeenAgo > 5000) {
+        msg = `aguardando uma aba do ${ai.site} com a extensão "${ai.browserExt}"…`;
+      } else if (st.state === 'claimed') {
+        msg = `colando na aba do ${ai.label}…`;
+      } else {
+        msg = `aguardando a aba do ${ai.label}…`;
+      }
+      if (msg !== lastMsg) { progress.report({ message: msg }); lastMsg = msg; }
+      await sleep(400);
+    }
+    await bridge.request(port, 'POST', '/cancel', { id }).catch(() => {});
+    return { ok: false, error: 'tempo esgotado' };
+  });
+
+  if (result && result.ok) {
+    vscode.window.showInformationMessage(payload.autoSend ? `Enviado ao ${ai.label}.` : `Colado no ${ai.label}. Revise no navegador e aperte Enter.`);
+  } else if (result && result.error !== 'cancelado') {
+    await vscode.env.clipboard.writeText(question ? `${text}\n\n---\n\n${question}` : text);
+    vscode.window.showWarningMessage(`Não foi possível colar no ${ai.label} (${result.error}). O contexto foi copiado: cole manualmente com Ctrl+V.`);
+  }
+}
+
+// ---------- construção a partir da seleção ----------
+async function buildFromUris(uris, title) {
+  const cfg = vscode.workspace.getConfiguration('codeContext');
   const maxFiles = cfg.get('maxFiles', 1500);
   let result;
   try {
@@ -264,55 +347,91 @@ async function copyUris(uris, title) {
     });
   } catch (err) {
     if (err instanceof TooManyFiles) {
-      vscode.window.showWarningMessage(`Mais de ${maxFiles} arquivos: selecione uma pasta menor (ou aumente "mdContext.maxFiles" / adicione exclusões).`);
-      return;
+      vscode.window.showWarningMessage(`Mais de ${maxFiles} arquivos: selecione uma pasta menor (ou aumente "codeContext.maxFiles" / adicione exclusões).`);
+      return null;
     }
-    if (err instanceof vscode.CancellationError) return;
+    if (err instanceof vscode.CancellationError) return null;
     throw err;
   }
-  // Fora do withProgress: a notificação final não pode segurar o indicador de progresso
-  if (!result.built) { vscode.window.showWarningMessage('Nenhum arquivo para copiar (tudo ignorado?).'); return; }
-  await deliver(result.built.text, result.built, result.skippedSecrets ? `${result.skippedSecrets} arquivo(s) sensível(is) ignorado(s).` : '');
+  if (!result.built) { vscode.window.showWarningMessage('Nenhum arquivo para copiar (tudo ignorado?).'); return null; }
+  return result;
 }
 
+function buildFromEditor() {
+  const ed = vscode.window.activeTextEditor;
+  if (!ed) { vscode.window.showWarningMessage('Nenhum editor aberto.'); return null; }
+  const doc = ed.document;
+  const rel = displayPath(doc.uri.fsPath);
+  const sel = ed.selection;
+  const text = sel.isEmpty ? doc.getText() : doc.getText(sel);
+  const title = sel.isEmpty ? rel : `${rel} (linhas ${sel.start.line + 1}-${sel.end.line + 1})`;
+  const fence = fenceFor(text);
+  return `### ${title}\n${fence}${langOf(rel) || doc.languageId}\n${text}${text.endsWith('\n') ? '' : '\n'}${fence}\n`;
+}
+
+function selectedUris(uri, uris) { return uris && uris.length ? uris : uri ? [uri] : []; }
+function titleFor(list) { return list.length === 1 ? displayPath(list[0].fsPath) : `${list.length} itens selecionados`; }
+function workspaceTarget() {
+  const folders = vscode.workspace.workspaceFolders;
+  if (!folders?.length) { vscode.window.showWarningMessage('Abra uma pasta primeiro.'); return null; }
+  return { uris: folders.map(f => f.uri), title: folders.map(f => f.name).join(', ') };
+}
+const secretsNote = r => r.skippedSecrets ? `${r.skippedSecrets} arquivo(s) sensível(is) ignorado(s).` : '';
+
+// ---------- comandos ----------
 function activate(context) {
-  context.subscriptions.push(
-    vscode.commands.registerCommand('mdContext.copyResources', async (uri, uris) => {
-      const list = (uris && uris.length ? uris : uri ? [uri] : []);
-      if (!list.length) return vscode.commands.executeCommand('mdContext.copyWorkspace');
-      const title = list.length === 1 ? displayPath(list[0].fsPath) : `${list.length} itens selecionados`;
-      await copyUris(list, title);
-    }),
+  bridge = new Bridge(context);
+  // Sobe o servidor logo, para a extensão do Chrome mostrar "conectado" (se a porta estiver livre)
+  bridge.ensure(vscode.workspace.getConfiguration('codeContext').get('ai.port', 39517));
+  context.subscriptions.push({ dispose: () => bridge.dispose() });
 
-    vscode.commands.registerCommand('mdContext.copyWorkspace', async () => {
-      const folders = vscode.workspace.workspaceFolders;
-      if (!folders?.length) { vscode.window.showWarningMessage('Abra uma pasta primeiro.'); return; }
-      await copyUris(folders.map(f => f.uri), folders.map(f => f.name).join(', '));
-    }),
+  const reg = (id, fn) => context.subscriptions.push(vscode.commands.registerCommand(id, fn));
 
-    vscode.commands.registerCommand('mdContext.copyEditor', async () => {
-      const ed = vscode.window.activeTextEditor;
-      if (!ed) { vscode.window.showWarningMessage('Nenhum editor aberto.'); return; }
-      const doc = ed.document;
-      const rel = displayPath(doc.uri.fsPath);
-      const sel = ed.selection;
-      let text, title;
-      if (!sel.isEmpty) {
-        text = doc.getText(sel);
-        title = `${rel} (linhas ${sel.start.line + 1}-${sel.end.line + 1})`;
-      } else {
-        text = doc.getText();
-        title = rel;
-      }
-      const fence = fenceFor(text);
-      const out = `### ${title}\n${fence}${langOf(rel) || doc.languageId}\n${text}${text.endsWith('\n') ? '' : '\n'}${fence}\n`;
-      await deliver(out, { included: 1, skipped: 0 });
-    }),
+  reg('codeContext.copyResources', async (uri, uris) => {
+    const list = selectedUris(uri, uris);
+    if (!list.length) return vscode.commands.executeCommand('codeContext.copyWorkspace');
+    const r = await buildFromUris(list, titleFor(list));
+    if (r) await deliver(r.built.text, r.built, secretsNote(r));
+  });
+  reg('codeContext.copyWorkspace', async () => {
+    const t = workspaceTarget(); if (!t) return;
+    const r = await buildFromUris(t.uris, t.title);
+    if (r) await deliver(r.built.text, r.built, secretsNote(r));
+  });
+  reg('codeContext.copyEditor', async () => {
+    const out = buildFromEditor();
+    if (out) await deliver(out, { included: 1, skipped: 0 });
+  });
+  reg('codeContext.saveLast', saveLast);
 
-    vscode.commands.registerCommand('mdContext.saveLast', saveLast)
-  );
+  reg('codeContext.sendResources', async (uri, uris) => {
+    const list = selectedUris(uri, uris);
+    if (!list.length) return vscode.commands.executeCommand('codeContext.sendWorkspace');
+    const r = await buildFromUris(list, titleFor(list));
+    if (r) await sendToAI(r.built.text);
+  });
+  reg('codeContext.sendWorkspace', async () => {
+    const t = workspaceTarget(); if (!t) return;
+    const r = await buildFromUris(t.uris, t.title);
+    if (r) await sendToAI(r.built.text);
+  });
+  reg('codeContext.sendEditor', async () => {
+    const out = buildFromEditor();
+    if (out) await sendToAI(out);
+  });
+  reg('codeContext.selectAI', async () => {
+    const cur = currentAI().id;
+    const pick = await vscode.window.showQuickPick(
+      Object.entries(AI_TARGETS).map(([id, t]) => ({ label: t.label, description: id === cur ? 'atual' : t.site, id })),
+      { title: 'IA de destino do "Enviar para a IA"' });
+    if (pick) await vscode.workspace.getConfiguration('codeContext').update('ai.target', pick.id, vscode.ConfigurationTarget.Global);
+  });
+  reg('codeContext.copyPairingCode', async () => {
+    await vscode.env.clipboard.writeText(bridge.token());
+    vscode.window.showInformationMessage('Código de pareamento copiado. Cole no popup da extensão "Code Context" no navegador.');
+  });
 }
 
-function deactivate() {}
+function deactivate() { if (bridge) bridge.dispose(); }
 
 module.exports = { activate, deactivate, _test: { globToRegExp, makeMatcher, renderTree, fenceFor } };

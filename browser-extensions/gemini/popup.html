@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 13px system-ui, sans-serif; width: 300px; margin: 12px; color: #202124; }
+  h1 { font-size: 14px; margin: 0 0 10px; }
+  label { display: block; margin: 8px 0 3px; color: #5f6368; }
+  input { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #dadce0; border-radius: 4px; font: inherit; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  button { flex: 1; padding: 7px; border: 0; border-radius: 4px; background: #1a73e8; color: #fff; cursor: pointer; font: inherit; }
+  button.secondary { background: #e8eaed; color: #202124; }
+  #status { margin-top: 12px; padding: 8px; border-radius: 4px; background: #f1f3f4; }
+  #status.ok { background: #e6f4ea; color: #137333; }
+  #status.bad { background: #fce8e6; color: #c5221f; }
+  .hint { color: #5f6368; font-size: 12px; margin-top: 10px; line-height: 1.4; }
+</style>
+</head>
+<body>
+  <h1>Code Context → Gemini</h1>
+  <label for="token">Código de pareamento</label>
+  <input id="token" type="password" placeholder="cole o código do VSCode" autocomplete="off">
+  <label for="port">Porta</label>
+  <input id="port" type="number" min="1024" max="65535">
+  <div class="row">
+    <button id="save">Salvar e testar</button>
+    <button id="test" class="secondary">Testar</button>
+  </div>
+  <div id="status">…</div>
+  <p class="hint">No VSCode: Ctrl+Shift+P → <b>Code Context: Copiar código de pareamento</b>. Deixe uma aba do gemini.google.com aberta.</p>
+  <script src="popup.js"></script>
+</body>
+</html>
