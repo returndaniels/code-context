@@ -259,6 +259,16 @@ async function saveLast() {
   }
 }
 
+// Registro local (eventos desta janela); o painel junta com o registro da ponte
+const localLog = [];
+let localSeq = 0;
+const logListeners = new Set();
+function logLocal(level, msg) {
+  localLog.push({ id: 'l' + (++localSeq), t: Date.now(), level, msg });
+  if (localLog.length > 300) localLog.splice(0, localLog.length - 300);
+  for (const fn of logListeners) { try { fn(); } catch { /* ignora */ } }
+}
+
 async function saveText(text) { lastOutput = text; await saveLast(); }
 
 // ---------- envio à IA (via extensão do navegador) ----------
@@ -288,11 +298,13 @@ async function sendToAI(text, opts = {}) {
   const autoSend = opts.autoSend !== undefined ? !!opts.autoSend : cfg.get('ai.autoSend', false);
   const payload = { target: ai.id, text, question: question.trim(), mode, fileName: `contexto-${folder}.md`, autoSend };
 
+  logLocal('info', `enviando ${tokStr(text)} tokens ao ${ai.label} (modo ${mode}${payload.question ? ', com pergunta' : ''}${autoSend ? ', envio automático' : ''})`);
   await bridge.ensure(port);
   let id;
   try {
     ({ id } = await bridge.request(port, 'POST', '/enqueue', payload));
   } catch (err) {
+    logLocal('error', `não foi possível falar com a ponte local na porta ${port}: ${err.message}`);
     await vscode.env.clipboard.writeText(text);
     vscode.window.showErrorMessage(`Não foi possível usar a ponte local na porta ${port} (${err.message}). O contexto foi copiado para a área de transferência.`);
     return { ok: false, error: err.message };
@@ -306,6 +318,7 @@ async function sendToAI(text, opts = {}) {
     let lastMsg = '';
     while (Date.now() - start < timeoutMs) {
       if (token.isCancellationRequested) {
+        logLocal('warn', 'envio cancelado por você');
         await bridge.request(port, 'POST', '/cancel', { id }).catch(() => {});
         return { ok: false, error: 'cancelado' };
       }
@@ -313,22 +326,27 @@ async function sendToAI(text, opts = {}) {
       try { st = await bridge.request(port, 'GET', `/status?id=${id}`); } catch { st = null; }
       if (st && st.state === 'done') return st.result;
       let msg;
-      if (st && st.authFailAgo !== null && st.authFailAgo < 5000 && (st.extSeenAgo === null || st.extSeenAgo > 5000)) {
+      const connMs = (st && st.connectedMs) || 40000;
+      const connected = st && st.extSeenAgo !== null && st.extSeenAgo < connMs;
+      if (st && st.authFailAgo !== null && st.authFailAgo < 5000 && !connected) {
         msg = 'a extensão do navegador está com o código de pareamento errado (comando "Code Context: Copiar código de pareamento").';
-      } else if (!st || st.extSeenAgo === null || st.extSeenAgo > 5000) {
+      } else if (!connected) {
         msg = `aguardando uma aba do ${ai.site} com a extensão "${ai.browserExt}"…`;
       } else if (st.state === 'claimed') {
-        msg = `colando na aba do ${ai.label}…`;
+        msg = `extensão do navegador pegou o contexto; colando na aba do ${ai.label}…`;
       } else {
-        msg = `aguardando a aba do ${ai.label}…`;
+        msg = `aguardando a extensão do navegador pegar o contexto…`;
       }
-      if (msg !== lastMsg) { progress.report({ message: msg }); lastMsg = msg; }
+      if (msg !== lastMsg) { progress.report({ message: msg }); logLocal('info', msg); lastMsg = msg; }
       await sleep(400);
     }
+    logLocal('error', `tempo esgotado (${timeoutMs / 1000}s): nenhuma aba do ${ai.label} pegou o contexto`);
     await bridge.request(port, 'POST', '/cancel', { id }).catch(() => {});
     return { ok: false, error: 'tempo esgotado' };
   });
 
+  if (result && result.ok) logLocal('info', `concluído: ${payload.autoSend ? 'enviado' : 'colado'} no ${ai.label}`);
+  else if (result && result.error !== 'cancelado') logLocal('error', `não concluído: ${result.error}; contexto copiado para a área de transferência`);
   if (result && result.ok) {
     vscode.window.showInformationMessage(payload.autoSend ? `Enviado ao ${ai.label}.` : `Colado no ${ai.label}. Revise no navegador e aperte Enter.`);
   } else if (result && result.error !== 'cancelado') {
@@ -401,7 +419,8 @@ function activate(context) {
   // Painel lateral com a interface de parâmetros
   const panel = new PanelProvider(context, {
     AI_TARGETS, buildFromUris, deliver, saveText, sendToAI, displayPath, bridge, approxTokens,
-    collectFiles, isTooManyFiles: err => err instanceof TooManyFiles
+    collectFiles, isTooManyFiles: err => err instanceof TooManyFiles,
+    localLog, logListeners, logLocal
   });
   context.subscriptions.push(vscode.window.registerWebviewViewProvider('codeContext.panel', panel, { webviewOptions: { retainContextWhenHidden: true } }));
   reg('codeContext.openPanel', () => vscode.commands.executeCommand('workbench.view.extension.codeContext'));

@@ -2,7 +2,7 @@
   "name": "code-context",
   "displayName": "Code Context",
   "description": "Gera contexto do código (árvore + arquivos) para copiar, salvar ou enviar direto ao chat de IA no navegador (Gemini por padrão).",
-  "version": "0.6.1",
+  "version": "0.8.0",
   "publisher": "local",
   "license": "MIT",
   "engines": {
@@ -241,5 +241,6 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/returndaniels/code-context"
-  }
+  },
+  "icon": "media/logo.png"
 }

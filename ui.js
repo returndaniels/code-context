@@ -35,6 +35,14 @@ class PanelProvider {
     this.items = context.workspaceState.get('codeContext.panelItems', []);
     this.lastStats = null;
     this.busy = null;
+    // Registro: eventos da ponte (buscados por /log) + eventos locais desta janela
+    this.serverLog = [];
+    this.serverId = null;
+    this.serverSeq = 0;
+    this.logClearedAt = 0;
+    this.logSig = '';
+    this.prevStatus = null;
+    api.logListeners.add(() => this.pushLog());
   }
 
   cfg() { return vscode.workspace.getConfiguration('codeContext'); }
@@ -48,7 +56,8 @@ class PanelProvider {
       vscode.window.showErrorMessage(`Code Context: ${err.message}`);
       this.pushState();
     }));
-    const timer = setInterval(() => { if (view.visible) this.pushStatus(); }, 3000);
+    // A cada 1s com o painel visível: status da conexão + novos eventos do registro
+    const timer = setInterval(() => { if (view.visible) this.pushStatus(); }, 1000);
     const sub = vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('codeContext')) this.pushState(); });
     view.onDidDispose(() => { clearInterval(timer); sub.dispose(); this.view = null; });
   }
@@ -87,7 +96,7 @@ class PanelProvider {
   // ---------- mensagens do webview ----------
   async onMessage(m) {
     switch (m.type) {
-      case 'ready': return this.pushState();
+      case 'ready': this.logSig = ''; return this.pushState();
 
       case 'addFiles':
       case 'addFolders': {
@@ -182,6 +191,13 @@ class PanelProvider {
       }
 
       case 'copyPairing': return vscode.commands.executeCommand('codeContext.copyPairingCode');
+      case 'clearLog': this.logClearedAt = Date.now(); this.logSig = ''; return this.pushLog();
+      case 'copyLog': {
+        const lines = this.mergedLog().map(e => `${new Date(e.t).toLocaleTimeString()} [${e.level}] ${e.msg}`);
+        await vscode.env.clipboard.writeText(lines.join('\n') || '(registro vazio)');
+        vscode.window.showInformationMessage('Registro de conexão copiado.');
+        return;
+      }
       case 'openSettingsJson': return vscode.commands.executeCommand('workbench.action.openSettings', 'codeContext');
     }
   }
@@ -212,17 +228,75 @@ class PanelProvider {
   }
 
   async pushStatus() {
-    if (!this.view) return;
+    if (!this.view || this.statusInFlight) return;   // evita buscas sobrepostas (registro duplicado)
+    this.statusInFlight = true;
+    try { await this.pushStatusNow(); } finally { this.statusInFlight = false; }
+  }
+
+  async pushStatusNow() {
     const port = this.cfg().get('ai.port', 39517);
     let status;
     try {
       await this.api.bridge.ensure(port);
       const h = await this.api.bridge.request(port, 'GET', '/health');
-      status = { bridge: true, seen: h.extSeenAgo || {}, authFailAgo: h.authFailAgo };
-    } catch {
-      status = { bridge: false, seen: {}, authFailAgo: null };
+      status = { bridge: true, seen: h.extSeenAgo || {}, authFailAgo: h.authFailAgo, connectedMs: h.connectedMs || 40000 };
+      await this.fetchServerLog(port);
+    } catch (err) {
+      status = { bridge: false, seen: {}, authFailAgo: null, error: err.message };
     }
+    this.logTransitions(status);
     this.post({ type: 'status', status });
+    this.pushLog();
+  }
+
+  async fetchServerLog(port) {
+    const r = await this.api.bridge.request(port, 'GET', `/log?since=${this.serverSeq}`);
+    if (r.serverId !== this.serverId) {
+      // A ponte mudou (outra janela assumiu ou reiniciou): recomeça a contagem, mantém o histórico
+      if (this.serverId) this.api.logLocal('warn', 'a ponte local foi reiniciada ou passou para outra janela do VSCode');
+      this.serverId = r.serverId; this.serverSeq = 0;
+      const full = await this.api.bridge.request(port, 'GET', '/log?since=0');
+      r.entries = full.entries;
+    }
+    for (const e of r.entries) {
+      if (e.seq <= this.serverSeq && this.serverLog.some(x => x.id === `${this.serverId}:${e.seq}`)) continue;
+      this.serverLog.push({ id: `${this.serverId}:${e.seq}`, t: e.t, level: e.level, msg: e.msg });
+      this.serverSeq = Math.max(this.serverSeq, e.seq);
+    }
+    if (this.serverLog.length > 300) this.serverLog.splice(0, this.serverLog.length - 300);
+  }
+
+  // Eventos que só o painel percebe: ponte caiu/voltou, aba do navegador sumiu
+  logTransitions(status) {
+    const prev = this.prevStatus;
+    this.prevStatus = status;
+    if (!prev) return;
+    if (prev.bridge && !status.bridge) this.api.logLocal('error', `ponte local indisponível: ${status.error || 'sem resposta'}`);
+    if (!prev.bridge && status.bridge) this.api.logLocal('info', 'ponte local respondendo de novo');
+    const target = this.cfg().get('ai.target', 'gemini');
+    const lim = status.connectedMs || 40000;
+    const was = prev.seen[target], now = status.seen[target];
+    const wasOn = was !== undefined && was !== null && was < lim, isOn = now !== undefined && now !== null && now < lim;
+    if (!wasOn && isOn && prev.bridge) this.api.logLocal('info', `extensão do navegador (${target}) conectada e aguardando contexto`);
+    if (wasOn && !isOn) {
+      this.api.logLocal('warn', `extensão do navegador (${target}) sem contato há mais de ${Math.round(lim / 1000)}s: Chrome fechado ou extensão desativada/recarregada?`);
+    }
+  }
+
+  mergedLog() {
+    return [...this.serverLog, ...this.api.localLog]
+      .filter(e => e.t > this.logClearedAt)
+      .sort((a, b) => a.t - b.t)
+      .slice(-200);
+  }
+
+  pushLog() {
+    if (!this.view) return;
+    const entries = this.mergedLog();
+    const sig = entries.length + ':' + (entries.length ? entries[entries.length - 1].id : '');
+    if (sig === this.logSig) return;
+    this.logSig = sig;
+    this.post({ type: 'log', entries });
   }
 
   html() {
@@ -258,6 +332,14 @@ class PanelProvider {
   button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
   button:disabled { opacity: .5; cursor: default; }
   button.link { background: none; color: var(--vscode-textLink-foreground); padding: 0; }
+  button.outline {
+    background: transparent; color: var(--vscode-textLink-foreground);
+    border: 1px solid var(--vscode-textLink-foreground); padding: 3px 10px;
+    transition: background-color .12s, color .12s;
+  }
+  button.outline:hover { background: var(--vscode-textLink-foreground); color: var(--vscode-editor-background); }
+  button.outline:active { opacity: .85; }
+  button.outline:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
   .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   .row > button { flex: 1 1 auto; }
   .full { width: 100%; margin-top: 6px; }
@@ -283,6 +365,19 @@ class PanelProvider {
   .dot.bad { background: var(--vscode-errorForeground); }
   .stats { margin-top: 8px; font-size: 12px; color: var(--vscode-descriptionForeground); }
   .msg { margin-top: 6px; font-size: 12px; min-height: 1em; }
+  #log { margin-top: 6px; max-height: 240px; overflow: auto; padding: 4px 6px; border-radius: 2px;
+    background: var(--vscode-textCodeBlock-background, rgba(127,127,127,.1));
+    font-family: var(--vscode-editor-font-family); font-size: 11px; line-height: 1.5; }
+  #log .ln { display: flex; gap: 6px; white-space: pre-wrap; word-break: break-word; }
+  #log .ln .tm { flex: none; color: var(--vscode-descriptionForeground); }
+  #log .ln.warn .tx { color: var(--vscode-editorWarning-foreground, #cca700); }
+  #log .ln.error .tx { color: var(--vscode-errorForeground); }
+  #log .ln.debug .tx { color: var(--vscode-descriptionForeground); }
+  #log .none { color: var(--vscode-descriptionForeground); font-style: italic; }
+  .badge { display: inline-block; min-width: 14px; padding: 0 5px; margin-left: 4px; border-radius: 8px; text-align: center;
+    font-size: 10px; text-transform: none; letter-spacing: 0;
+    background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
+  .badge.err { background: var(--vscode-errorForeground); color: var(--vscode-editor-background); }
   .msg.ok { color: var(--vscode-testing-iconPassed, #3fb950); }
   .msg.bad { color: var(--vscode-errorForeground); }
 </style>
@@ -312,7 +407,7 @@ class PanelProvider {
   </select>
   <div class="check"><input type="checkbox" id="autoSend"><label for="autoSend">Enviar a mensagem automaticamente (senão só cola e você aperta Enter)</label></div>
   <div class="status"><span class="dot" id="dot"></span><span id="statusText">…</span></div>
-  <div class="row" id="pairRow"><button class="link" data-cmd="copyPairing">Copiar código de pareamento</button></div>
+  <div class="row" id="pairRow"><button class="outline" data-cmd="copyPairing">Copiar código de pareamento</button></div>
 
   <button class="full" id="send">Enviar</button>
   <div class="row">
@@ -321,6 +416,15 @@ class PanelProvider {
   </div>
   <div class="msg" id="msg"></div>
   <div class="stats" id="stats"></div>
+
+  <details id="logBox">
+    <summary>Registro de conexão <span class="badge" id="logBadge" hidden></span></summary>
+    <div id="log"><div class="none">Nada registrado ainda.</div></div>
+    <div class="row">
+      <button class="secondary" id="copyLog">Copiar registro</button>
+      <button class="secondary" id="clearLog">Limpar</button>
+    </div>
+  </details>
 
   <details id="settingsBox">
     <summary>Configurações</summary>
@@ -346,9 +450,41 @@ class PanelProvider {
 
   $('question').value = saved.question || '';
   $('settingsBox').open = !!saved.settingsOpen;
+  $('logBox').open = !!saved.logOpen;
+  $('logBox').addEventListener('toggle', () => { persist(); if ($('logBox').open) { seenErrors = errorCount; renderBadge(); scrollLogEnd(); } });
+  $('copyLog').addEventListener('click', () => vscode.postMessage({ type: 'copyLog' }));
+  $('clearLog').addEventListener('click', () => vscode.postMessage({ type: 'clearLog' }));
+  let errorCount = 0, seenErrors = 0, logCount = 0;
+  function scrollLogEnd() { $('log').scrollTop = $('log').scrollHeight; }
+  function renderBadge() {
+    const b = $('logBadge');
+    const unseen = errorCount - seenErrors;
+    if ($('logBox').open || (!unseen && !logCount)) { b.hidden = true; return; }
+    b.hidden = false;
+    b.textContent = unseen > 0 ? unseen + (unseen === 1 ? ' erro' : ' erros') : String(logCount);
+    b.className = 'badge' + (unseen > 0 ? ' err' : '');
+  }
+  function renderLog(entries) {
+    const box = $('log');
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 20;
+    box.innerHTML = '';
+    if (!entries.length) { box.innerHTML = '<div class="none">Nada registrado ainda.</div>'; }
+    for (const e of entries) {
+      const ln = document.createElement('div'); ln.className = 'ln ' + e.level;
+      const tm = document.createElement('span'); tm.className = 'tm'; tm.textContent = new Date(e.t).toLocaleTimeString();
+      const tx = document.createElement('span'); tx.className = 'tx'; tx.textContent = e.msg;
+      ln.append(tm, tx); box.append(ln);
+    }
+    logCount = entries.length;
+    errorCount = entries.filter(e => e.level === 'error').length;
+    if ($('logBox').open) seenErrors = errorCount;
+    if (seenErrors > errorCount) seenErrors = errorCount;   // registro limpo
+    renderBadge();
+    if (atEnd) scrollLogEnd();
+  }
   $('question').addEventListener('input', () => persist());
   $('settingsBox').addEventListener('toggle', () => persist());
-  function persist() { vscode.setState({ ...(vscode.getState() || {}), question: $('question').value, settingsOpen: $('settingsBox').open }); }
+  function persist() { vscode.setState({ ...(vscode.getState() || {}), question: $('question').value, settingsOpen: $('settingsBox').open, logOpen: $('logBox').open }); }
 
   document.querySelectorAll('[data-cmd]').forEach(b => b.addEventListener('click', () => vscode.postMessage({ type: b.dataset.cmd })));
 
@@ -360,6 +496,7 @@ class PanelProvider {
   $('saveFile').addEventListener('click', () => { msg(''); vscode.postMessage({ type: 'saveFile' }); });
   $('send').addEventListener('click', () => {
     msg('');
+    if (!$('logBox').open) { $('logBox').open = true; }
     vscode.postMessage({ type: 'send', target: $('target').value, mode: $('mode').value, autoSend: $('autoSend').checked, question: $('question').value });
   });
 
@@ -553,9 +690,9 @@ class PanelProvider {
     const ago = status.seen[t.id];
     let cls = '', text;
     if (!status.bridge) { cls = 'bad'; text = 'Ponte local desligada (porta em uso por outro programa?)'; }
-    else if (ago !== undefined && ago < 6000) { cls = 'ok'; text = 'Navegador conectado: aba do ' + t.label + ' pronta'; }
+    else if (ago !== undefined && ago !== null && ago < (status.connectedMs || 40000)) { cls = 'ok'; text = 'Extensão do navegador conectada (' + t.label + ')'; }
     else if (status.authFailAgo !== null && status.authFailAgo < 6000) { cls = 'bad'; text = 'Extensão do navegador com código de pareamento errado'; }
-    else { text = 'Nenhuma aba do ' + t.site + ' com a extensão "' + t.browserExt + '" conectada'; }
+    else { text = 'Extensão "' + t.browserExt + '" não conectada (Chrome aberto e extensão ativa?)'; }
     $('dot').className = 'dot ' + cls;
     $('statusText').textContent = text;
     $('pairRow').style.display = cls === 'ok' ? 'none' : '';
@@ -575,6 +712,8 @@ class PanelProvider {
     } else if (m.type === 'treeInvalidate') {
       for (const k of Object.keys(trees)) delete trees[k];
       if (state) for (const it of state.items) if (it.isDir && openSet.has(it.path + '::')) loadTree(it.path);
+    } else if (m.type === 'log') {
+      renderLog(m.entries);
     } else if (m.type === 'status') {
       status = m.status; renderStatus();
     } else if (m.type === 'sent') {

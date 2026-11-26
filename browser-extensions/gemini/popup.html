@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <style>
   body { font: 13px system-ui, sans-serif; width: 300px; margin: 12px; color: #202124; }
-  h1 { font-size: 14px; margin: 0 0 10px; }
+  h1 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  h1 img { width: 22px; height: 22px; }
   label { display: block; margin: 8px 0 3px; color: #5f6368; }
   input { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #dadce0; border-radius: 4px; font: inherit; }
   .row { display: flex; gap: 8px; margin-top: 12px; }
@@ -17,7 +18,7 @@
 </style>
 </head>
 <body>
-  <h1>Code Context → Gemini</h1>
+  <h1><img src="icons/icon48.png" alt="">Code Context → Gemini</h1>
   <label for="token">Código de pareamento</label>
   <input id="token" type="password" placeholder="cole o código do VSCode" autocomplete="off">
   <label for="port">Porta</label>
