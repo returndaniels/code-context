@@ -9,6 +9,7 @@ Hoje a IA suportada para envio direto é o **Gemini** (gemini.google.com, inclui
 Botão direito no explorer (um ou vários arquivos/pastas) ou no editor (arquivo ou seleção):
 
 - **Gerar contexto de código**: copia para a área de transferência. A notificação oferece **Copiar** (de novo), **Salvar como arquivo** (.md) e **Enviar ao Gemini**.
+- **Painel Code Context** (ícone na barra lateral): monta a lista de arquivos/pastas, escreve a pergunta, escolhe a IA e o modo, e edita todas as configurações num formulário. No explorer, **Adicionar ao painel do Code Context** joga a seleção na lista.
 - **Enviar contexto para a IA**: pede uma pergunta opcional e cola tudo na aba da IA usada mais recentemente, na conversa atual. Você revisa e aperta Enter.
 
 Na paleta (Ctrl+Shift+P), categoria **Code Context**: versões para o workspace inteiro, **Escolher IA de destino** e **Copiar código de pareamento**.

@@ -87,6 +87,12 @@ class Bridge {
     if (origin) return send(res, 403, { error: 'origin' });
     if (!tokenOk) return send(res, 401, { error: 'token' });
 
+    if (url.pathname === '/health' && req.method === 'GET') {
+      const now = Date.now();
+      const seen = {};
+      for (const [t, at] of Object.entries(this.extSeenAt)) seen[t] = now - at;
+      return send(res, 200, { extSeenAgo: seen, authFailAgo: this.authFailAt ? now - this.authFailAt : null });
+    }
     if (url.pathname === '/enqueue' && req.method === 'POST') {
       const payload = await readJson(req);
       // Um item novo substitui os que ainda não foram pegos

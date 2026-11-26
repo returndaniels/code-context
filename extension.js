@@ -5,6 +5,7 @@ const os = require('os');
 const fs = require('fs/promises');
 const { execFile } = require('child_process');
 const { Bridge } = require('./bridge');
+const { PanelProvider } = require('./ui');
 
 const SECRET_PATTERNS = [
   '**/.env', '**/.env.*', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.ppk',
@@ -140,6 +141,7 @@ function displayPath(abs) {
   const folder = folders.find(f => abs === f.uri.fsPath || abs.startsWith(f.uri.fsPath + path.sep));
   if (!folder) return abs;
   const rel = path.relative(folder.uri.fsPath, abs).split(path.sep).join('/');
+  if (!rel) return folder.name;   // a própria raiz do workspace
   return folders.length > 1 ? `${folder.name}/${rel}` : rel;
 }
 
@@ -257,26 +259,34 @@ async function saveLast() {
   }
 }
 
+async function saveText(text) { lastOutput = text; await saveLast(); }
+
 // ---------- envio à IA (via extensão do navegador) ----------
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function sendToAI(text) {
+// opts (vindos do painel): { target, question, mode, autoSend }. Sem opts, usa as configurações
+// e pergunta a instrução numa caixa de entrada, como nos comandos.
+async function sendToAI(text, opts = {}) {
   lastOutput = text;
   const cfg = vscode.workspace.getConfiguration('codeContext');
   const port = cfg.get('ai.port', 39517);
-  const ai = currentAI();
-  const question = await vscode.window.showInputBox({
-    title: `Enviar ao ${ai.label} (${tokStr(text)} tokens)`,
-    prompt: 'Pergunta ou instrução (opcional). Enter envia, Esc cancela.',
-    placeHolder: 'Ex.: explique como esse módulo funciona',
-    ignoreFocusOut: true
-  });
-  if (question === undefined) return;
+  const ai = opts.target && AI_TARGETS[opts.target] ? { id: opts.target, ...AI_TARGETS[opts.target] } : currentAI();
+  let question = opts.question;
+  if (question === undefined) {
+    question = await vscode.window.showInputBox({
+      title: `Enviar ao ${ai.label} (${tokStr(text)} tokens)`,
+      prompt: 'Pergunta ou instrução (opcional). Enter envia, Esc cancela.',
+      placeHolder: 'Ex.: explique como esse módulo funciona',
+      ignoreFocusOut: true
+    });
+    if (question === undefined) return { ok: false, error: 'cancelado' };
+  }
 
-  let mode = cfg.get('ai.mode', 'auto');
+  let mode = opts.mode || cfg.get('ai.mode', 'auto');
   if (mode === 'auto') mode = approxTokens(text) > cfg.get('ai.fileAboveTokens', 30000) ? 'file' : 'text';
   const folder = vscode.workspace.workspaceFolders?.[0]?.name || 'contexto';
-  const payload = { target: ai.id, text, question: question.trim(), mode, fileName: `contexto-${folder}.md`, autoSend: cfg.get('ai.autoSend', false) };
+  const autoSend = opts.autoSend !== undefined ? !!opts.autoSend : cfg.get('ai.autoSend', false);
+  const payload = { target: ai.id, text, question: question.trim(), mode, fileName: `contexto-${folder}.md`, autoSend };
 
   await bridge.ensure(port);
   let id;
@@ -285,7 +295,7 @@ async function sendToAI(text) {
   } catch (err) {
     await vscode.env.clipboard.writeText(text);
     vscode.window.showErrorMessage(`Não foi possível usar a ponte local na porta ${port} (${err.message}). O contexto foi copiado para a área de transferência.`);
-    return;
+    return { ok: false, error: err.message };
   }
 
   const timeoutMs = cfg.get('ai.timeoutSeconds', 60) * 1000;
@@ -325,6 +335,7 @@ async function sendToAI(text) {
     await vscode.env.clipboard.writeText(question ? `${text}\n\n---\n\n${question}` : text);
     vscode.window.showWarningMessage(`Não foi possível colar no ${ai.label} (${result.error}). O contexto foi copiado: cole manualmente com Ctrl+V.`);
   }
+  return result;
 }
 
 // ---------- construção a partir da seleção ----------
@@ -386,6 +397,20 @@ function activate(context) {
   context.subscriptions.push({ dispose: () => bridge.dispose() });
 
   const reg = (id, fn) => context.subscriptions.push(vscode.commands.registerCommand(id, fn));
+
+  // Painel lateral com a interface de parâmetros
+  const panel = new PanelProvider(context, {
+    AI_TARGETS, buildFromUris, deliver, saveText, sendToAI, displayPath, bridge, approxTokens,
+    collectFiles, isTooManyFiles: err => err instanceof TooManyFiles
+  });
+  context.subscriptions.push(vscode.window.registerWebviewViewProvider('codeContext.panel', panel, { webviewOptions: { retainContextWhenHidden: true } }));
+  reg('codeContext.openPanel', () => vscode.commands.executeCommand('workbench.view.extension.codeContext'));
+  reg('codeContext.addToPanel', async (uri, uris) => {
+    const list = selectedUris(uri, uris);
+    if (!list.length) return;
+    panel.addUris(list);
+    await vscode.commands.executeCommand('workbench.view.extension.codeContext');
+  });
 
   reg('codeContext.copyResources', async (uri, uris) => {
     const list = selectedUris(uri, uris);

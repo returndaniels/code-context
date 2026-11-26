@@ -2,7 +2,7 @@
   "name": "code-context",
   "displayName": "Code Context",
   "description": "Gera contexto do código (árvore + arquivos) para copiar, salvar ou enviar direto ao chat de IA no navegador (Gemini por padrão).",
-  "version": "0.4.1",
+  "version": "0.6.1",
   "publisher": "local",
   "license": "MIT",
   "engines": {
@@ -61,6 +61,16 @@
         "command": "codeContext.copyPairingCode",
         "title": "Copiar código de pareamento (extensão do navegador)",
         "category": "Code Context"
+      },
+      {
+        "command": "codeContext.openPanel",
+        "title": "Abrir painel",
+        "category": "Code Context"
+      },
+      {
+        "command": "codeContext.addToPanel",
+        "title": "Adicionar ao painel do Code Context",
+        "category": "Code Context"
       }
     ],
     "menus": {
@@ -72,6 +82,10 @@
         {
           "command": "codeContext.sendResources",
           "group": "9_cutcopypaste@100"
+        },
+        {
+          "command": "codeContext.addToPanel",
+          "group": "9_cutcopypaste@101"
         }
       ],
       "editor/context": [
@@ -91,6 +105,10 @@
         },
         {
           "command": "codeContext.sendResources",
+          "when": "false"
+        },
+        {
+          "command": "codeContext.addToPanel",
           "when": "false"
         }
       ]
@@ -200,6 +218,24 @@
           "description": "IA que recebe o contexto em \"Enviar para a IA\"."
         }
       }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codeContext",
+          "title": "Code Context",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "codeContext": [
+        {
+          "type": "webview",
+          "id": "codeContext.panel",
+          "name": "Contexto"
+        }
+      ]
     }
   },
   "repository": {
